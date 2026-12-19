@@ -10,6 +10,7 @@ Pipeline: Silver (normalizado) → Dedup Cross-Portal → Gold (limpio + intelig
 from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, ArrayType
+import math
 import unicodedata
 import re
 
@@ -172,26 +173,57 @@ def prepare_for_matching(df_silver: DataFrame) -> DataFrame:
 # 3. BLOCKING + MATCHING
 # ─────────────────────────────────────────────────────────────────
 
+def area_band_width(area_tolerance: float) -> float:
+    """Ancho (en log(area)) de las franjas de área usadas como clave del join.
+
+    Dos áreas cumplen |a - b| / max(a, b) <= tol  ⇔  log(max) - log(min) <= -log(1 - tol).
+    Con franjas de ese ancho, cualquier par que pase el filtro de área cae en la
+    misma franja o en una contigua. El margen de 0.1 % absorbe el redondeo en el
+    límite exacto (franjas un poco más anchas solo añaden candidatos, nunca quitan).
+    """
+    if not 0 < area_tolerance < 1:
+        raise ValueError(f"area_tolerance debe estar en (0, 1): {area_tolerance}")
+    return -math.log1p(-area_tolerance) * 1.001
+
+
 def find_cross_portal_matches(df_prepared: DataFrame,
                                area_tolerance: float = 0.10,
                                location_sim_threshold: float = 0.5,
                                max_price_ratio: float = 1.25,
                                min_match_score: float = 0.80) -> DataFrame:
-    a = df_prepared.alias("a")
-    b = df_prepared.alias("b")
+    # Blocking por franja de área: antes el join solo usaba ciudad + habitaciones
+    # y el filtro de área se aplicaba después, así que en bloques grandes
+    # (Bogotá, 3 habitaciones) se generaban millones de pares para descartarlos.
+    # Ahora la franja de área entra como clave de igualdad: "a" queda en su franja
+    # y "b" se replica en su franja y las dos vecinas, de modo que cada par
+    # candidato aparece exactamente una vez. El filtro de área de abajo sigue
+    # siendo el que decide; el resultado es el mismo, con muchos menos pares.
+    band_width = area_band_width(area_tolerance)
+    # Se exige área en ambos lados — evita falsos positivos de registros
+    # incompletos que recibirían un area_sim por defecto de 0.5.
+    df_banded = (
+        df_prepared
+        .filter(F.col("area_m2").isNotNull() & (F.col("area_m2") > 0))
+        .withColumn("_area_band",
+                    F.floor(F.log(F.col("area_m2")) / F.lit(band_width)).cast("long"))
+    )
+    a = df_banded.alias("a")
+    b = (
+        df_banded
+        .withColumn("_area_band",
+                    F.explode(F.array(F.col("_area_band") - 1,
+                                      F.col("_area_band"),
+                                      F.col("_area_band") + 1)))
+        .alias("b")
+    )
 
     pairs = (
         a.join(b, on=[
             F.col("a.city_token") == F.col("b.city_token"),
             F.col("a.habitaciones") == F.col("b.habitaciones"),
+            F.col("a._area_band") == F.col("b._area_band"),
         ], how="inner")
-        .filter(
-            (F.col("a.fuente") < F.col("b.fuente")) &
-            # Require BOTH sides to have area — prevents false positives from
-            # incomplete records getting a default 0.5 area_sim score.
-            F.col("a.area_m2").isNotNull() &
-            F.col("b.area_m2").isNotNull()
-        )
+        .filter(F.col("a.fuente") < F.col("b.fuente"))
     )
 
     # Filtro de área — both non-null guaranteed by the join filter above
